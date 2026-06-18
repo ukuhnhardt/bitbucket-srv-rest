@@ -491,7 +491,7 @@ BitbucketRest.prototype.needsWorkPullRequest = function (projKey, repo, prId, us
   })
 }
 
-BitbucketRest.prototype.deletePullRequest = function (projKey, repoSlug, prId, asUserOpt, asUserPwdOpt) {
+BitbucketRest.prototype.deletePullRequest = function (projKey, repoSlug, prId, version, asUserOpt, asUserPwdOpt) {
   asUserOpt = asUserOpt || this.getAuth()[0]
   asUserPwdOpt = asUserPwdOpt || this.getAuth()[1]
   var self = this
@@ -503,6 +503,10 @@ BitbucketRest.prototype.deletePullRequest = function (projKey, repoSlug, prId, a
       }
       reject(resp.statusCode)
     })
+      .json({
+        version: version
+      })
+      .auth(asUserOpt, asUserPwdOpt, true)
   })
 }
 // this is done with Q promise
