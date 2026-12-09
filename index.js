@@ -13,13 +13,20 @@ var _ = require('underscore')
  *   okStatuses - HTTP error statuses to resolve on anyway, e.g. 409 for "already exists"
  *   validate   - (body) => error message, or falsy if the body is fine
  *   result     - (body, res) => resolved value, defaults to the body
+ *   rejectWith - (body, res) => rejection value for HTTP status and validation failures, for callers
+ *                that depend on a method's established rejection value (the RestError is logged instead)
  */
 function respond (label, resolve, reject, opts = {}) {
   return function (err, res, body) {
     const fail = (reason, cause) => reject(restError(label, reason, this, res, body, cause))
+    const failHttp = reason => {
+      if (!opts.rejectWith) return fail(reason)
+      console.error(restError(label, reason, this, res, body).message)
+      reject(opts.rejectWith(body, res))
+    }
     if (err) return fail(`request failed: ${err.message}`, err)
     if (!opts.anyStatus && res.statusCode >= 400 && !(opts.okStatuses || []).includes(res.statusCode)) {
-      return fail(`HTTP ${res.statusCode}`)
+      return failHttp(`HTTP ${res.statusCode}`)
     }
     if (opts.json && typeof body === 'string') {
       try {
@@ -29,7 +36,7 @@ function respond (label, resolve, reject, opts = {}) {
       }
     }
     const invalid = opts.validate && opts.validate(body)
-    if (invalid) return fail(`${invalid} (HTTP ${res.statusCode})`)
+    if (invalid) return failHttp(`${invalid} (HTTP ${res.statusCode})`)
     resolve(opts.result ? opts.result(body, res) : body)
   }
 }
@@ -54,6 +61,9 @@ const ANY_STATUS_JSON = { anyStatus: true, json: true }
 const ANY_STATUS_VOID = { anyStatus: true, result: () => undefined }
 const VOID = { result: () => undefined }
 const bodyErrors = body => body && body.errors && 'errors in response'
+// established rejection values: the response's errors array, or the bare HTTP status
+const rejectWithErrors = body => body.errors
+const rejectWithStatus = (body, res) => res.statusCode
 
 var BitbucketRest = function (opts) {
   this.baseUrl = opts.baseUrl
@@ -149,7 +159,7 @@ BitbucketRest.prototype.updateRepoDefaultBranch = function (projectKey, repoSlug
   const self = this
   return new Promise((resolve, reject) => {
     request.put(`${self.baseUrl}/rest/api/latest/projects/${projectKey}/repos/${repoSlug}/default-branch`,
-      respond('updateRepoDefaultBranch', resolve, reject, VOID)
+      respond('updateRepoDefaultBranch', resolve, reject, { ...VOID, rejectWith: rejectWithStatus })
     )
       .json({
         id: defaultBranchId
@@ -254,7 +264,7 @@ BitbucketRest.prototype.setGlobalGroupPermission = function (permission = 'LICEN
   var self = this
   return new Promise((resolve, reject) => {
     request.put(`${self.baseUrl}/rest/api/1.0/admin/permissions/groups?permission=${permission}&name=${group}`,
-      respond('setGlobalGroupPermission', resolve, reject, VOID)
+      respond('setGlobalGroupPermission', resolve, reject, { ...VOID, rejectWith: rejectWithStatus })
     ).auth(...self.getAuth(), true)
   })
 
@@ -437,6 +447,7 @@ BitbucketRest.prototype.updatePullRequestStatus = function (projKey, repo, prId,
       respond('updatePullRequestStatus', resolve, reject, {
         anyStatus: true,
         validate: bodyErrors,
+        rejectWith: rejectWithErrors,
         result: () => console.log('updatePullRequestStatus: PR', prId, status, 'by', userName),
       })
     ).json({ status: status }).auth(userName, pw, true)
@@ -461,7 +472,7 @@ BitbucketRest.prototype.deletePullRequest = function (projKey, repoSlug, prId, v
   var self = this
   return new Promise((resolve, reject) => {
     request.del(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + prId,
-      respond('deletePullRequest', resolve, reject, VOID)
+      respond('deletePullRequest', resolve, reject, { ...VOID, rejectWith: rejectWithStatus })
     )
       .json({
         version: version
@@ -486,6 +497,7 @@ BitbucketRest.prototype.createPR = function (projKey, fromRepo, fromRef, toRepo,
     respond('createPR', deferred.resolve, deferred.reject, {
       anyStatus: true,
       validate: data => !(data && data.id) && 'no pull request in response',
+      rejectWith: data => data,
     })
   ).json({
     'title': title,
@@ -698,7 +710,8 @@ BitbucketRest.prototype.sendBuildResult = function (latestFromChangeset, key, re
   return new RSVP.Promise(function (resolve, reject) {
     request.post(self.baseUrl + '/rest/build-status/1.0/commits/' + latestFromChangeset, function (err, res, data) {
       console.log('build result sent', result, "response", data)
-      respond('sendBuildResult', resolve, reject, { ...ANY_STATUS_VOID, validate: bodyErrors }).call(this, err, res, data)
+      respond('sendBuildResult', resolve, reject, { ...ANY_STATUS_VOID, validate: bodyErrors, rejectWith: rejectWithErrors })
+        .call(this, err, res, data)
     }).json({
       'state': result,
       // this is just bla bla
@@ -718,7 +731,8 @@ BitbucketRest.prototype.sendBambooBuildResult = function (projKey, repoSlug, ref
   return new RSVP.Promise(function (resolve, reject) {
     request.post(self.baseUrl + `/rest/api/1.0/projects/${projKey}/repos/${repoSlug}/commits/${latestFromChangeset}/builds`, function (err, res, data) {
       console.log('build result sent', ref, state, options, "response", data)
-      respond('sendBambooBuildResult', resolve, reject, { ...ANY_STATUS_VOID, validate: bodyErrors }).call(this, err, res, data)
+      respond('sendBambooBuildResult', resolve, reject, { ...ANY_STATUS_VOID, validate: bodyErrors, rejectWith: rejectWithErrors })
+        .call(this, err, res, data)
     }).json({
       ...options,
       'state': state,
@@ -821,7 +835,7 @@ BitbucketRest.prototype.completeTask = function (taskId) {
 BitbucketRest.prototype.setMailServer = function (hostname, port, senderddress) {
   const self = this
   return new Promise((resolve, reject) => {
-    request.put(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, respond('setMailServer', resolve, reject))
+    request.put(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, respond('setMailServer', resolve, reject, { rejectWith: rejectWithStatus }))
       .json({ hostname, port, 'sender-address': senderddress })
       .auth(...self.getAuth(), true)
   })
@@ -830,7 +844,7 @@ BitbucketRest.prototype.setMailServer = function (hostname, port, senderddress) 
 BitbucketRest.prototype.deleteMailServer = function () {
   const self = this
   return new Promise((resolve, reject) => {
-    request.del(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, respond('deleteMailServer', resolve, reject, VOID))
+    request.del(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, respond('deleteMailServer', resolve, reject, { ...VOID, rejectWith: rejectWithStatus }))
       .auth(...self.getAuth(), true)
   })
 }
@@ -838,7 +852,7 @@ BitbucketRest.prototype.deleteMailServer = function () {
 BitbucketRest.prototype.getUser = function (username) {
   const self = this
   return new Promise((resolve, reject) => {
-    request.get(`${self.baseUrl}/rest/api/1.0/users/${username}`, respond('getUser', resolve, reject, { json: true }))
+    request.get(`${self.baseUrl}/rest/api/1.0/users/${username}`, respond('getUser', resolve, reject, { json: true, rejectWith: rejectWithStatus }))
       .auth(...self.getAuth(), true)
   })
 }
