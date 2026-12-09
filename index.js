@@ -4,6 +4,57 @@ var child_process = require('child_process')
 var Q = require('q')
 var _ = require('underscore')
 
+/*
+ * Request callback that settles the promise on every outcome, so a failed request can't throw inside
+ * the callback and leave the promise pending. Rejections are Errors with method, url, status and a
+ * body excerpt.
+ *   json       - parse a string body
+ *   anyStatus  - resolve on any HTTP status (only transport errors reject)
+ *   okStatuses - HTTP error statuses to resolve on anyway, e.g. 409 for "already exists"
+ *   validate   - (body) => error message, or falsy if the body is fine
+ *   result     - (body, res) => resolved value, defaults to the body
+ */
+function respond (label, resolve, reject, opts = {}) {
+  return function (err, res, body) {
+    const fail = (reason, cause) => reject(restError(label, reason, this, res, body, cause))
+    if (err) return fail(`request failed: ${err.message}`, err)
+    if (!opts.anyStatus && res.statusCode >= 400 && !(opts.okStatuses || []).includes(res.statusCode)) {
+      return fail(`HTTP ${res.statusCode}`)
+    }
+    if (opts.json && typeof body === 'string') {
+      try {
+        body = JSON.parse(body)
+      } catch (e) {
+        return fail(`invalid JSON response (HTTP ${res.statusCode}): ${e.message}`, e)
+      }
+    }
+    const invalid = opts.validate && opts.validate(body)
+    if (invalid) return fail(`${invalid} (HTTP ${res.statusCode})`)
+    resolve(opts.result ? opts.result(body, res) : body)
+  }
+}
+
+function restError (label, reason, req, res, body, cause) {
+  const method = req && req.method
+  const url = req && req.uri ? req.uri.href.replace(/(password=)[^&]*/gi, '$1***') : undefined
+  let excerpt = typeof body === 'string' ? body : JSON.stringify(body)
+  if (excerpt && excerpt.length > 500) excerpt = excerpt.substring(0, 500) + '...'
+  const error = new Error(`${label}: ${method} ${url} ${reason}${excerpt ? ' - ' + excerpt : ''}`)
+  error.name = 'RestError'
+  error.method = method
+  error.url = url
+  error.status = res ? res.statusCode : undefined
+  error.body = body
+  if (cause) error.cause = cause
+  return error
+}
+
+const ANY_STATUS = { anyStatus: true }
+const ANY_STATUS_JSON = { anyStatus: true, json: true }
+const ANY_STATUS_VOID = { anyStatus: true, result: () => undefined }
+const VOID = { result: () => undefined }
+const bodyErrors = body => body && body.errors && 'errors in response'
+
 var BitbucketRest = function (opts) {
   this.baseUrl = opts.baseUrl
   this.gitBaseUrl = opts.gitBaseUrl
@@ -40,40 +91,27 @@ BitbucketRest.prototype.createProject = function (key, name) {
 BitbucketRest.prototype.getProject = function (projectKey) {
   const self = this
   return new RSVP.Promise((resolve, reject) => {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '?limit=1000', function (err, res, data) {
-      if (!err) {
-        resolve(JSON.parse(data))
-      } else {
-        reject()
-      }
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '?limit=1000',
+      respond('getProject', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
   })
 }
 
 BitbucketRest.prototype.getRepos = function (projectKey) {
   const self = this
   return new RSVP.Promise((resolve, reject) => {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos?limit=1000', function (err, res, data) {
-      if (!err) {
-        resolve(JSON.parse(data))
-        return
-      } else {
-        reject()
-      }
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos?limit=1000',
+      respond('getRepos', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
   })
 }
 
 BitbucketRest.prototype.getRepo = function (projectKey, repoSlug) {
   const self = this
   return new RSVP.Promise((resolve, reject) => {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoSlug, function (err, res, data) {
-      if (!err) {
-        resolve(JSON.parse(data))
-      } else {
-        reject()
-      }
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoSlug,
+      respond('getRepo', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
   })
 }
 
@@ -110,13 +148,9 @@ BitbucketRest.prototype.createRepository = function (projectKey, repoName, repoZ
 BitbucketRest.prototype.updateRepoDefaultBranch = function (projectKey, repoSlug, defaultBranchId) {
   const self = this
   return new Promise((resolve, reject) => {
-    request.put(`${self.baseUrl}/rest/api/latest/projects/${projectKey}/repos/${repoSlug}/default-branch`, function (err, res, data) {
-      if (res.statusCode < 400) {
-        resolve()
-        return
-      }
-      reject(res.statusCode, res.statusMessage)
-    })
+    request.put(`${self.baseUrl}/rest/api/latest/projects/${projectKey}/repos/${repoSlug}/default-branch`,
+      respond('updateRepoDefaultBranch', resolve, reject, VOID)
+    )
       .json({
         id: defaultBranchId
       })
@@ -132,10 +166,9 @@ BitbucketRest.prototype.fork = function (projectKey, repoName, forkName, user) {
   }
   var deferred = Q.defer()
   console.log('forking', repoName, 'to', forkName)
-  request.post(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName, function (err, res, data) {
-    if (!err) deferred.resolve(data)
-    else deferred.reject(err)
-  }).json({
+  request.post(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName,
+    respond('fork', deferred.resolve, deferred.reject, ANY_STATUS)
+  ).json({
     'name': forkName,
     'slug': forkName,
     'project': {
@@ -153,10 +186,9 @@ BitbucketRest.prototype.forkToProject = function (projectKey, repoName, toProjKe
   }
   var deferred = Q.defer()
   console.log(`forking ${projectKey}/${repoName} to' ${toProjKey}/${forkName}`)
-  request.post(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName, function (err, res, data) {
-    if (!err) deferred.resolve(data)
-    else deferred.reject(err)
-  }).json({
+  request.post(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName,
+    respond('forkToProject', deferred.resolve, deferred.reject, ANY_STATUS)
+  ).json({
     'name': forkName,
     'slug': forkName,
     'project': {
@@ -173,10 +205,9 @@ BitbucketRest.prototype.createPrivateFork = function (projectKey, repoName, fork
     password: 'admin',
   }
   return new RSVP.Promise(function (resolve, reject) {
-    request.post(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName, function (err, res, data) {
-      if (!err) resolve()
-      reject()
-    }).json({
+    request.post(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName,
+      respond('createPrivateFork', resolve, reject, ANY_STATUS_VOID)
+    ).json({
       'name': forkName,
       'slug': forkName,
     }).auth(user.name, user.password, true)
@@ -196,14 +227,9 @@ BitbucketRest.prototype.deletePrivateFork = function (projKey, repo) {
 BitbucketRest.prototype.getForks = function (projectKey, repoName) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName + '/forks', function (err, res, data) {
-      if (err) {
-        reject()
-        return
-      }
-      var forks = JSON.parse(data)
-      resolve(forks)
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projectKey + '/repos/' + repoName + '/forks',
+      respond('getForks', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
   })
 }
 
@@ -218,13 +244,7 @@ BitbucketRest.prototype.searchGroups = function (projId = '', repoId = '', searc
   const groupsUrl = self.baseUrl + '/rest/api/latest/groups?' + urlParams.join('&')
   console.log('searching groups', groupsUrl)
   return new Promise((resolve, reject) => request
-    .get(groupsUrl, function (err, res, data) {
-      if (!err) {
-        resolve(JSON.parse(data))
-      } else {
-        reject(err)
-      }
-    })
+    .get(groupsUrl, respond('searchGroups', resolve, reject, ANY_STATUS_JSON))
     .auth(...self.getAuth(), true),
   )
 }
@@ -233,14 +253,9 @@ BitbucketRest.prototype.searchGroups = function (projId = '', repoId = '', searc
 BitbucketRest.prototype.setGlobalGroupPermission = function (permission = 'LICENSED_USER', group) {
   var self = this
   return new Promise((resolve, reject) => {
-    request.put(`${self.baseUrl}/rest/api/1.0/admin/permissions/groups?permission=${permission}&name=${group}`, function (err, res, data) {
-      if (!err && res.statusCode < 400) {
-        resolve()
-      } else {
-        console.error('setGlobalGroupPermission', err, data)
-        reject(res.statusCode)
-      }
-    }).auth(...self.getAuth(), true)
+    request.put(`${self.baseUrl}/rest/api/1.0/admin/permissions/groups?permission=${permission}&name=${group}`,
+      respond('setGlobalGroupPermission', resolve, reject, VOID)
+    ).auth(...self.getAuth(), true)
   })
 
 }
@@ -251,8 +266,7 @@ BitbucketRest.prototype.setRepositoryGroupPermissions = function (projKey, repoS
   return new RSVP.Promise(function (resolve, reject) {
     request.put(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + `/permissions/groups?permission=${permission}&name=${group}`, function (err, res, data) {
       console.log(`set repo permissions for group:`, projKey, repoSlug, group, permission)
-      if (!err) resolve()
-      else reject()
+      respond('setRepositoryGroupPermissions', resolve, reject, ANY_STATUS_VOID).call(this, err, res, data)
     }).auth(...self.getAuth(), true)
   })
 }
@@ -262,8 +276,7 @@ BitbucketRest.prototype.deleteRepositoryGroupPermissions = function (projKey, re
   return new RSVP.Promise(function (resolve, reject) {
     request.del(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + `/permissions/groups?name=${group}`, function (err, res, data) {
       console.log(`delete repo ${projKey}/${repoSlug} permissions for group ${group}`)
-      if (!err) resolve()
-      else reject()
+      respond('deleteRepositoryGroupPermissions', resolve, reject, ANY_STATUS_VOID).call(this, err, res, data)
     }).auth(...self.getAuth(), true)
   })
 }
@@ -274,8 +287,7 @@ BitbucketRest.prototype.setRepositoryUserPermissions = function (projKey, repoNa
   return new RSVP.Promise(function (resolve, reject) {
     request.put(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoName + `/permissions/users?permission=${permission}&name=${username}`, function (err, res, data) {
       console.log('set repo write permissions for', projKey, repoName, username, permission)
-      if (!err) resolve()
-      else reject()
+      respond('setRepositoryUserPermissions', resolve, reject, ANY_STATUS_VOID).call(this, err, res, data)
     }).auth(...self.getAuth(), true)
   })
 }
@@ -286,8 +298,7 @@ BitbucketRest.prototype.setProjectGroupPermissions = function (projKey, group, p
   return new RSVP.Promise(function (resolve, reject) {
     request.put(self.baseUrl + '/rest/api/1.0/projects/' + projKey + `/permissions/groups?permission=${permission}&name=${group}`, function (err, res, data) {
       console.log('set project write permissions for', projKey, group, permission)
-      if (!err) resolve()
-      else reject()
+      respond('setProjectGroupPermissions', resolve, reject, ANY_STATUS_VOID).call(this, err, res, data)
     }).auth(...self.getAuth(), true)
   })
 }
@@ -298,8 +309,7 @@ BitbucketRest.prototype.setProjectUserPermissions = function (projKey, username,
   return new RSVP.Promise(function (resolve, reject) {
     request.put(self.baseUrl + '/rest/api/1.0/projects/' + projKey + `/permissions/users?permission=${permission}&name=${username}`, function (err, res, data) {
       console.log('set project write permissions for', projKey, username, permission)
-      if (!err) resolve()
-      else reject()
+      respond('setProjectUserPermissions', resolve, reject, ANY_STATUS_VOID).call(this, err, res, data)
     }).auth(...self.getAuth(), true)
   })
 }
@@ -307,21 +317,14 @@ BitbucketRest.prototype.setProjectUserPermissions = function (projKey, username,
 BitbucketRest.prototype.createUser = function (user) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    //        console.log('creating user', user);
     request.post(self.baseUrl + '/rest/api/1.0/admin/users?' +
-      'name=' + user.name +
-      '&password=' + user.password +
-      '&displayName=' + user.displayName +
-      '&emailAddress=' + user.emailAddress,
-      function (err, res, data) {
-        // console.log('created user', user);
-        if (!err) {
-          resolve(data) // done
-        } else {
-          console.log(err)
-          reject()
-        }
-      }).json({}).auth(...self.getAuth(), true)
+      'name=' + encodeURIComponent(user.name) +
+      '&password=' + encodeURIComponent(user.password) +
+      '&displayName=' + encodeURIComponent(user.displayName) +
+      '&emailAddress=' + encodeURIComponent(user.emailAddress),
+      // 409: the user already exists
+      respond('createUser', resolve, reject, { okStatuses: [409] })
+    ).json({}).auth(...self.getAuth(), true)
   })
 }
 
@@ -330,15 +333,8 @@ BitbucketRest.prototype.deleteUser = function (user) {
   return new RSVP.Promise(function (resolve, reject) {
     request.del(self.baseUrl + '/rest/api/1.0/admin/users?' +
       'name=' + user.name,
-      function (err, res, data) {
-        // console.log('deleted user', data);
-        if (!err) {
-          resolve() // done
-        } else {
-          console.log(err)
-          reject()
-        }
-      }).json({}).auth(...self.getAuth(), true)
+      respond('deleteUser', resolve, reject, ANY_STATUS_VOID)
+    ).json({}).auth(...self.getAuth(), true)
   })
 }
 
@@ -346,14 +342,8 @@ BitbucketRest.prototype.getUsers = function (filter) {
   const self = this
   return new Promise((resolve, reject) => {
     request.get(self.baseUrl + '/rest/api/1.0/admin/users?filter=' + filter,
-      function (err, res, data) {
-        if (!err) {
-          resolve(data)
-        } else {
-          console.error(err)
-          reject()
-        }
-      })
+      respond('getUsers', resolve, reject, ANY_STATUS)
+    )
       .auth(...self.getAuth(), true)
   })
 }
@@ -368,15 +358,9 @@ BitbucketRest.prototype.addUserGroups = function (user, groups) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
     // console.log(`adding ${user} to ${groups}`)
-    request.post(self.baseUrl + '/rest/api/1.0/admin/users/add-groups', function (err, res, data) {
-      if (!err) {
-        // console.log(`added ${user} to ${groups}`)
-        resolve() // done
-      } else {
-        console.log(err)
-        reject()
-      }
-    }).json({
+    request.post(self.baseUrl + '/rest/api/1.0/admin/users/add-groups',
+      respond('addUserGroups', resolve, reject, ANY_STATUS_VOID)
+    ).json({
       'user': user,
       'groups': groups,
     }).auth(...self.getAuth(), true)
@@ -386,28 +370,18 @@ BitbucketRest.prototype.addUserGroups = function (user, groups) {
 BitbucketRest.prototype.createGroup = function (name) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.post(self.baseUrl + '/rest/api/1.0/admin/groups?name=' + name, function (err, res, data) {
-      if (!err) {
-        resolve() // done
-      } else {
-        console.log(err)
-        reject()
-      }
-    }).json({}).auth(...self.getAuth(), true)
+    request.post(self.baseUrl + '/rest/api/1.0/admin/groups?name=' + name,
+      respond('createGroup', resolve, reject, ANY_STATUS_VOID)
+    ).json({}).auth(...self.getAuth(), true)
   })
 }
 
 BitbucketRest.prototype.deleteGroup = function (name) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.del(self.baseUrl + '/rest/api/1.0/admin/groups?name=' + name, function (err, res, data) {
-      if (!err) {
-        resolve() // done
-      } else {
-        console.log(err)
-        reject()
-      }
-    }).json({}).auth(...self.getAuth(), true)
+    request.del(self.baseUrl + '/rest/api/1.0/admin/groups?name=' + name,
+      respond('deleteGroup', resolve, reject, ANY_STATUS_VOID)
+    ).json({}).auth(...self.getAuth(), true)
   })
 }
 
@@ -424,15 +398,12 @@ BitbucketRest.prototype.deleteProject = function (projectKey) {
 BitbucketRest.prototype.deleteRepository = function (projKey, repo) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.del(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repo, function (err, res, data) {
-      if (err) {
-        console.error(err)
-        reject(err)
-        return
-      }
-      console.log('Deleted Repository', data)
-      resolve() // done
-    }).auth(...self.getAuth(), true)
+    request.del(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repo,
+      respond('deleteRepository', resolve, reject, {
+        anyStatus: true,
+        result: data => console.log('Deleted Repository', data),
+      })
+    ).auth(...self.getAuth(), true)
   })
 }
 
@@ -462,15 +433,13 @@ BitbucketRest.prototype.updatePullRequestStatus = function (projKey, repo, prId,
   pw = pw || userName
   status = status || 'APPROVED'
   return new RSVP.Promise(function (resolve, reject) {
-    request.put(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/pull-requests/' + prId + '/participants/' + userName, function (err, res, data) {
-      if (!err && !data.errors) {
-        console.log('updatePullRequestStatus: PR', prId, status, 'by', userName)
-        resolve()
-        return
-      }
-      console.log('updatePullRequestStatus: PR error', err, data.errors)
-      reject(data.errors)
-    }).json({ status: status }).auth(userName, pw, true)
+    request.put(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/pull-requests/' + prId + '/participants/' + userName,
+      respond('updatePullRequestStatus', resolve, reject, {
+        anyStatus: true,
+        validate: bodyErrors,
+        result: () => console.log('updatePullRequestStatus: PR', prId, status, 'by', userName),
+      })
+    ).json({ status: status }).auth(userName, pw, true)
   })
 }
 
@@ -478,14 +447,9 @@ BitbucketRest.prototype.needsWorkPullRequest = function (projKey, repo, prId, us
   userPwd = userPwd || userName
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.put(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/pull-requests/' + prId + '/participants/' + userName, function (err, resp, data) {
-      if (!err) {
-        resolve()
-        return
-      }
-      console.log('needs work update error', err)
-      reject()
-    }).json({
+    request.put(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/pull-requests/' + prId + '/participants/' + userName,
+      respond('needsWorkPullRequest', resolve, reject, ANY_STATUS_VOID)
+    ).json({
       'status': 'NEEDS_WORK',
     }).auth(userName, userPwd, true)
   })
@@ -496,13 +460,9 @@ BitbucketRest.prototype.deletePullRequest = function (projKey, repoSlug, prId, v
   asUserPwdOpt = asUserPwdOpt || this.getAuth()[1]
   var self = this
   return new Promise((resolve, reject) => {
-    request.del(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + prId, function (err, resp, data) {
-      if (!err && resp.statusCode < 399) {
-        resolve()
-        return
-      }
-      reject(resp.statusCode)
-    })
+    request.del(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + prId,
+      respond('deletePullRequest', resolve, reject, VOID)
+    )
       .json({
         version: version
       })
@@ -522,17 +482,12 @@ BitbucketRest.prototype.createPR = function (projKey, fromRepo, fromRef, toRepo,
   var fromProjKey = fromProjKeyOpt || projKey
   var self = this
   var deferred = Q.defer()
-  request.post(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + toRepo + '/pull-requests', function (err, res, data) {
-    if (err) {
-      console.log('error creating PR', err)
-      deferred.reject(err)
-    } else if (data && data.id) {
-      deferred.resolve(data)
-    } else {
-      console.log('problem creating PR', data)
-      deferred.reject(data)
-    }
-  }).json({
+  request.post(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + toRepo + '/pull-requests',
+    respond('createPR', deferred.resolve, deferred.reject, {
+      anyStatus: true,
+      validate: data => !(data && data.id) && 'no pull request in response',
+    })
+  ).json({
     'title': title,
     'description': desc,
     'state': 'OPEN',
@@ -567,14 +522,9 @@ BitbucketRest.prototype.createPR = function (projKey, fromRepo, fromRef, toRepo,
 BitbucketRest.prototype.getPullRequestActivities = function (projKey, repoSlug, id) {
   const self = this
   return new Promise((resolve, reject) => {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/activities', function (err, res, data) {
-      if (!err && !data.errors) {
-        resolve(JSON.parse(data))
-        return
-      }
-      console.error(err, JSON.stringify(data))
-      reject()
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/activities',
+      respond('getPullRequestActivities', resolve, reject, { anyStatus: true, json: true, validate: bodyErrors })
+    ).auth(...self.getAuth(), true)
   })
 }
 
@@ -584,17 +534,18 @@ BitbucketRest.prototype.commentPullRequest = function (projKey, repoSlug, id, te
   userPassword = userPassword || 'admin'
   severity = severity || 'NORMAL'
   return new RSVP.Promise(function (resolve, reject) {
-    console.log('comment PR', id, 'by user', userName, userPassword)
-    request.post(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/comments', function (err, res, data) {
-      if (!err && !data.errors) {
-        const { id, severity, state } = data
-        console.log('PR commented resp', { id, severity, state })
-        resolve(data)
-        return
-      }
-      console.error(err, JSON.stringify(data))
-      reject()
-    }).json({
+    console.log('comment PR', id, 'by user', userName)
+    request.post(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/comments',
+      respond('commentPullRequest', resolve, reject, {
+        anyStatus: true,
+        validate: bodyErrors,
+        result: data => {
+          const { id, severity, state } = data
+          console.log('PR commented resp', { id, severity, state })
+          return data
+        },
+      })
+    ).json({
       text: text,
       severity: severity,
     }).auth(userName, userPassword, true)
@@ -609,16 +560,17 @@ BitbucketRest.prototype.updatePullRequestComment = function (commentId, version,
   severity = severity || 'NORMAL'
   state = state || 'OPEN'
   return new Promise((resolve, reject) => {
-    request.put(`${self.baseUrl}/rest/api/1.0/projects/${projKey}/repos/${repoSlug}/pull-requests/${pullRequestId}/comments/${commentId}`, function (err, res, data) {
-      if (!err && !data.errors) {
-        const { id, severity, state } = data
-        console.log(`PR ${pullRequestId} comment updated resp`, { id, severity, state, userName })
-        resolve(data)
-        return
-      }
-      console.error(err, JSON.stringify(data))
-      reject()
-    }).json({
+    request.put(`${self.baseUrl}/rest/api/1.0/projects/${projKey}/repos/${repoSlug}/pull-requests/${pullRequestId}/comments/${commentId}`,
+      respond('updatePullRequestComment', resolve, reject, {
+        anyStatus: true,
+        validate: bodyErrors,
+        result: data => {
+          const { id, severity, state } = data
+          console.log(`PR ${pullRequestId} comment updated resp`, { id, severity, state, userName })
+          return data
+        },
+      })
+    ).json({
       severity, state, version,
     }).auth(userName, userPassword, true)
   })
@@ -646,16 +598,16 @@ BitbucketRest.prototype.updatePullRequest = function (id, version, projKey, from
         toRef: toRef,
       })
     }
-    request.put(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + fromRepo + '/pull-requests/' + id, function (err, res, data) {
-      console.log('PR updated', data.id)
-      if (!err && !data.errors) {
-        console.log('PR updated', data.id)
-        resolve(data)
-        return
-      }
-      console.error(err, JSON.stringify(data))
-      reject()
-    }).json(data).auth(...self.getAuth(), true)
+    request.put(self.baseUrl + '/rest/api/1.0/projects/' + projKey + '/repos/' + fromRepo + '/pull-requests/' + id,
+      respond('updatePullRequest', resolve, reject, {
+        anyStatus: true,
+        validate: bodyErrors,
+        result: data => {
+          console.log('PR updated', data.id)
+          return data
+        },
+      })
+    ).json(data).auth(...self.getAuth(), true)
 
   })
 }
@@ -663,10 +615,9 @@ BitbucketRest.prototype.updatePullRequest = function (id, version, projKey, from
 BitbucketRest.prototype.getPullRequests = function (prjKey, repoSlug, urlParams) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/pull-requests?' + urlParams, function (err, res, data) {
-      var prJson = JSON.parse(data)
-      resolve(prJson)
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/pull-requests?' + urlParams,
+      respond('getPullRequests', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
 
   })
 }
@@ -675,11 +626,9 @@ BitbucketRest.prototype.getPullRequest = function (prjKey, repoSlug, id, action)
   var self = this
   action = action || ''
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/' + action, function (err, res, data) {
-      //console.log(data);
-      var prJson = JSON.parse(data)
-      resolve(prJson)
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/' + action,
+      respond('getPullRequest', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
 
   })
 }
@@ -689,11 +638,9 @@ BitbucketRest.prototype.getPullRequestStatus = function (prjKey, repoSlug, id, a
   var action = 'merge'
   asUser = asUser || ['admin', 'admin']
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/' + action, function (err, res, data) {
-      //console.log(data);
-      var prJson = JSON.parse(data)
-      resolve(prJson)
-    }).auth(...asUser, true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/pull-requests/' + id + '/' + action,
+      respond('getPullRequestStatus', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...asUser, true)
 
   })
 }
@@ -710,19 +657,7 @@ BitbucketRest.prototype.mergePullRequest = function (prjKey, repoSlug, id, versi
     request.post({
       url,
       headers,
-    }, function (err, res, data) {
-      // console.log('merge result', data);
-      try {
-        if (err) {
-          throw err
-        }
-        var prJson = JSON.parse(data)
-        resolve(prJson)
-      } catch (exception) {
-        console.error('merge ', exception, data)
-        reject(exception, data)
-      }
-    }).auth(userName, pwd, true)
+    }, respond('mergePullRequest', resolve, reject, ANY_STATUS_JSON)).auth(userName, pwd, true)
 
   })
 }
@@ -749,10 +684,9 @@ BitbucketRest.prototype.setBranchPermissions = function (prjKey, repoSlug, ref, 
 BitbucketRest.prototype.getBranches = function (prjKey, repoSlug) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/branches', function (err, res, data) {
-      var branches = JSON.parse(data)
-      resolve(branches)
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/1.0/projects/' + prjKey + '/repos/' + repoSlug + '/branches',
+      respond('getBranches', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
   })
 }
 
@@ -764,12 +698,7 @@ BitbucketRest.prototype.sendBuildResult = function (latestFromChangeset, key, re
   return new RSVP.Promise(function (resolve, reject) {
     request.post(self.baseUrl + '/rest/build-status/1.0/commits/' + latestFromChangeset, function (err, res, data) {
       console.log('build result sent', result, "response", data)
-      if (data && data.errors) {
-        console.error('sendBuildResult error', data.errors)
-        reject(data.errors)
-        return
-      }
-      resolve()
+      respond('sendBuildResult', resolve, reject, { ...ANY_STATUS_VOID, validate: bodyErrors }).call(this, err, res, data)
     }).json({
       'state': result,
       // this is just bla bla
@@ -789,12 +718,7 @@ BitbucketRest.prototype.sendBambooBuildResult = function (projKey, repoSlug, ref
   return new RSVP.Promise(function (resolve, reject) {
     request.post(self.baseUrl + `/rest/api/1.0/projects/${projKey}/repos/${repoSlug}/commits/${latestFromChangeset}/builds`, function (err, res, data) {
       console.log('build result sent', ref, state, options, "response", data)
-      if (data && data.errors) {
-        console.error('sendBambooBuildResult error', data.errors)
-        reject(data.errors)
-        return
-      }
-      resolve()
+      respond('sendBambooBuildResult', resolve, reject, { ...ANY_STATUS_VOID, validate: bodyErrors }).call(this, err, res, data)
     }).json({
       ...options,
       'state': state,
@@ -812,12 +736,7 @@ BitbucketRest.prototype.setReviewerGroup = function (projKey, repoSlug = '', rev
   var self = this
   const url = self.baseUrl + `/rest/api/latest/projects/${projKey}${repoSlug ? '/repos/' + repoSlug : ''}/settings/reviewer-groups`
   return new Promise((resolve, reject) => request
-    .post(url, function (err, res, data) {
-      if (!err)
-        resolve(data)
-      else
-        reject(err)
-    })
+    .post(url, respond('setReviewerGroup', resolve, reject, ANY_STATUS))
     .json(reviewerGroup)
     .auth(...self.getAuth(), true),
   )
@@ -827,12 +746,7 @@ BitbucketRest.prototype.getReviewerGroups = function (projKey, repoSlug = '') {
   var self = this
   const url = self.baseUrl + `/rest/api/latest/projects/${projKey}${repoSlug ? '/repos/' + repoSlug : ''}/settings/reviewer-groups`
   return new Promise((resolve, reject) => request
-    .get(url, function (err, res, data) {
-      if (!err)
-        resolve(data)
-      else
-        reject(err)
-    })
+    .get(url, respond('getReviewerGroups', resolve, reject, ANY_STATUS))
     .auth(...self.getAuth(), true),
   )
 }
@@ -840,59 +754,36 @@ BitbucketRest.prototype.getReviewerGroups = function (projKey, repoSlug = '') {
 BitbucketRest.prototype.pullRequestSettings = function (projKey, repo, settings) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.post(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/settings/pull-requests', function (err, resp, data) {
-      if (!err) {
-        resolve(data)
-        return
-      }
-      console.error('pull-requests/settings ', err)
-      reject()
-    }).json(settings).auth(...self.getAuth(), true)
+    request.post(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/settings/pull-requests',
+      respond('pullRequestSettings', resolve, reject, ANY_STATUS)
+    ).json(settings).auth(...self.getAuth(), true)
   })
 }
 
 BitbucketRest.prototype.getPullRequestSettings = function (projKey, repo) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/settings/pull-requests', function (err, resp, data) {
-      if (!err) {
-        resolve(data)
-        return
-      }
-      console.error('pull-requests/settings ', err)
-      reject()
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/settings/pull-requests',
+      respond('getPullRequestSettings', resolve, reject, ANY_STATUS)
+    ).auth(...self.getAuth(), true)
   })
 }
 
 BitbucketRest.prototype.getCommits = function (projKey, repo) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.get(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/commits', function (err, resp, data) {
-      if (!err) {
-        //console.log('commites raw', data)
-        resolve(JSON.parse(data))
-        return
-      }
-      console.error('repo commits', err)
-      reject()
-    }).auth(...self.getAuth(), true)
+    request.get(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repo + '/commits',
+      respond('getCommits', resolve, reject, ANY_STATUS_JSON)
+    ).auth(...self.getAuth(), true)
   })
 }
 
 BitbucketRest.prototype.addComment = function (projKey, repoSlug, prId, comment) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.post(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + prId + '/comments', function (err, resp, data) {
-      //console.log('add comment resp', resp)
-      if (!err) {
-        // console.log('comment added', data)
-        resolve(data)
-        return
-      }
-      console.error('add comment', err)
-      reject()
-    }).json({
+    request.post(self.baseUrl + '/rest/api/latest/projects/' + projKey + '/repos/' + repoSlug + '/pull-requests/' + prId + '/comments',
+      respond('addComment', resolve, reject, ANY_STATUS)
+    ).json({
       'text': comment,
     }).auth(...self.getAuth(), true)
   })
@@ -901,15 +792,9 @@ BitbucketRest.prototype.addComment = function (projKey, repoSlug, prId, comment)
 BitbucketRest.prototype.addTask = function (anchorId, taskText) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.post(self.baseUrl + '/rest/api/latest/tasks', function (err, resp, data) {
-      if (!err) {
-        // console.log('added task', data)
-        resolve(data)
-        return
-      }
-      console.error('add task', err)
-      reject()
-    }).json({
+    request.post(self.baseUrl + '/rest/api/latest/tasks',
+      respond('addTask', resolve, reject, ANY_STATUS)
+    ).json({
       'anchor': {
         'id': anchorId,
         'type': 'COMMENT',
@@ -923,15 +808,9 @@ BitbucketRest.prototype.addTask = function (anchorId, taskText) {
 BitbucketRest.prototype.completeTask = function (taskId) {
   var self = this
   return new RSVP.Promise(function (resolve, reject) {
-    request.put(self.baseUrl + '/rest/api/latest/tasks/' + taskId, function (err, resp, data) {
-      if (!err) {
-        // console.log('complete task', data)
-        resolve(data)
-        return
-      }
-      console.error('complete task', err)
-      reject()
-    }).json({
+    request.put(self.baseUrl + '/rest/api/latest/tasks/' + taskId,
+      respond('completeTask', resolve, reject, ANY_STATUS)
+    ).json({
       'id': taskId,
       'state': 'RESOLVED',
     })
@@ -942,14 +821,7 @@ BitbucketRest.prototype.completeTask = function (taskId) {
 BitbucketRest.prototype.setMailServer = function (hostname, port, senderddress) {
   const self = this
   return new Promise((resolve, reject) => {
-    request.put(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, (err, resp, data) => {
-      if (!err && resp.statusCode < 400) {
-        // console.log('created bitbucket mail server', data)
-        resolve(data)
-        return
-      }
-      reject(resp.statusCode, err)
-    })
+    request.put(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, respond('setMailServer', resolve, reject))
       .json({ hostname, port, 'sender-address': senderddress })
       .auth(...self.getAuth(), true)
   })
@@ -958,14 +830,7 @@ BitbucketRest.prototype.setMailServer = function (hostname, port, senderddress) 
 BitbucketRest.prototype.deleteMailServer = function () {
   const self = this
   return new Promise((resolve, reject) => {
-    request.del(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, (err, resp, data) => {
-      if (!err && resp.statusCode < 400) {
-        // console.log('deleted bitbucket mail server')
-        resolve()
-        return
-      }
-      reject(resp.statusCode, err)
-    })
+    request.del(`${self.baseUrl}/rest/api/1.0/admin/mail-server`, respond('deleteMailServer', resolve, reject, VOID))
       .auth(...self.getAuth(), true)
   })
 }
@@ -973,14 +838,7 @@ BitbucketRest.prototype.deleteMailServer = function () {
 BitbucketRest.prototype.getUser = function (username) {
   const self = this
   return new Promise((resolve, reject) => {
-    request.get(`${self.baseUrl}/rest/api/1.0/users/${username}`, (err, resp, data) => {
-      if (!err && resp.statusCode < 400) {
-        // console.log('user details', data)
-        resolve(JSON.parse(data))
-        return
-      }
-      reject(resp.statusCode, err)
-    })
+    request.get(`${self.baseUrl}/rest/api/1.0/users/${username}`, respond('getUser', resolve, reject, { json: true }))
       .auth(...self.getAuth(), true)
   })
 }
